@@ -7,7 +7,7 @@ zipir's module is named `zipir`. Every decompressor is a `std.Io.Reader` over an
 Fetch the release's source package into your project. It holds only the build files, the source, the tests, and the license:
 
 ```sh
-zig fetch --save=zipir https://github.com/eneskemalergin/zipir/releases/download/v0.2.0/zipir-0.2.0-source.tar.gz
+zig fetch --save=zipir https://github.com/eneskemalergin/zipir/releases/download/v0.2.1/zipir-0.2.1-source.tar.gz
 ```
 
 Zig records the package and its hash in your `build.zig.zon`. Fetch the archive, never a live checkout or `.`: a fetch copies what it is given into Zig's package cache.
@@ -21,13 +21,14 @@ exe.root_module.addImport("zipir", zipir.module("zipir"));
 
 Your code can now `@import("zipir")`. Importing the module builds neither zipir's command nor its tests. To force every CPU kernel onto its portable path, pass `.@"kernel-backend" = .portable` beside `.target`; [Platforms and acceleration](Platforms-and-Acceleration) explains when that helps.
 
-To work against a local checkout instead, point the dependency at it: `.zipir = .{ .path = "../zipir" }` in `build.zig.zon`.
+To build against a local checkout without editing `build.zig.zon`, run `zig build --fork=../zipir`: wherever your dependency tree names zipir (matched by package name and fingerprint, whatever the version), Zig uses the checkout, and it fetches nothing for it.
 
 ## Workspaces
 
 A workspace is large, so allocate it once and reuse it:
 
-- about 197 KB for any decompressor;
+- about 172 KB for any decompressor;
+- 7.7 KB for a zlib or raw DEFLATE `SliceDecoder`, and 73 KB for a `bgzf.BlockDecoder`;
 - 429 KB for a gzip, zlib, or raw DEFLATE compressor;
 - 658 KB for a BGZF compressor, which stages two blocks of input to cut blocks as `bgzip` does.
 
@@ -51,7 +52,7 @@ while (decoder.reader.peekGreedy(1)) |chunk| {
 }
 ```
 
-A failed read is always `error.ReadFailed`; `decoder.err` then holds the reason, such as `CrcMismatch`, `Truncated`, `TrailingData`, or the input reader's own `ReadFailed`. To decode a whole stream into a writer, use one pump: `decoder.reader.streamRemaining(writer)`.
+A failed read is always `error.ReadFailed`; `decoder.err` then holds the reason, such as `CrcMismatch`, `Truncated`, `TrailingData`, or the input reader's own `ReadFailed`. Bytes read before that error came before the failed check, so treat them as unverified until the end of the stream ([when decoded bytes become readable](Formats-and-Limits#when-decoded-bytes-become-readable)). To decode a whole stream into a writer, use one pump: `decoder.reader.streamRemaining(writer)`. The input reader's buffer can be any size, except that `trailing_data = .leave` needs 16 bytes (28 for BGZF) to leave the following bytes in it.
 
 Options bound what untrusted input can cost:
 
@@ -76,6 +77,18 @@ try out.interface.flush();
 ## zlib and raw DEFLATE
 
 Every format namespace (`zipir.gzip`, `zipir.zlib`, `zipir.deflate`, `zipir.bgzf`) has the same `Decompressor`, `DecompressOptions`, `DecompressError`, `Compressor`, `CompressOptions`, and `CompressError`, so zlib and raw DEFLATE read and write exactly as above. `zipir.Decompressor(.zlib)` and `zipir.Compressor(.zlib)` name the same types when the format is a comptime value.
+
+For many independent streams already in memory, such as the binary arrays of an mzML file, `SliceDecoder` decodes one complete zlib or raw DEFLATE stream straight into a buffer you own, with a 7.7 KB workspace and up to about 16.3 KiB of stack:
+
+```zig
+// One whole zlib stream in memory, decoded into a buffer of the size you expect.
+const slicer = try allocator.create(zipir.zlib.SliceDecoder);
+defer allocator.destroy(slicer);
+const n = try slicer.decode(compressed, values);
+if (n != values.len) return error.ShortArray;
+```
+
+For zlib, `decode` checks the header and the Adler-32; for either format it rejects bytes after the stream, and `OutputLimitExceeded` means the stream needs more room than the buffer. Bytes of the buffer past the returned length are unspecified. Use the `Decompressor` reader for files and pipes, `SliceDecoder` for streams held whole in memory, and `bgzf.BlockDecoder` for single BGZF blocks.
 
 ## BGZF, indexes, and seeking
 
