@@ -31,23 +31,44 @@ Every decoder can fail with `Truncated`, `BadHuffman`, `BadSymbol`, `BadDistance
 
 `zipir.zlib` and `zipir.deflate` also declare `SliceDecoder`, for a complete stream held in memory:
 
-- `decode(self, input: []const u8, output: []u8) DecompressError!usize` decodes the stream in `input` into `output` and returns the decoded length. `OutputLimitExceeded` means the stream needs more room than `output`; bytes after the stream are `TrailingData`. `output` past the returned length, and all of it after an error, is unspecified. `input` and `output` must not overlap.
-- The workspace holds only tables (7,704 bytes), keeps nothing between calls, and may be moved or copied between them. An output under 16 KiB is decoded into a stack buffer and copied, so a call uses up to about 16.3 KiB of stack.
+- `decode(self, input: []const u8, output: []u8) SliceError!usize` decodes the stream in `input` into `output` and returns the decoded length. `OutputLimitExceeded` means the stream needs more room than `output`; bytes after the stream are `TrailingData`. `output` past the returned length, and all of it after an error, is unspecified. `input` and `output` must not overlap.
+- `SliceError` is the format's `DecompressError` without `ReadFailed`, `InputBufferTooSmall`, and `PeekTooLarge`, which a slice cannot raise.
+- The workspace holds only tables (10,980 bytes), keeps nothing between calls, and may be moved or copied between them. An output under 16 KiB is decoded into a stack buffer and copied, so a call uses up to about 16.3 KiB of stack.
 
 ## bgzf
 
 - `Decompressor`, `DecompressOptions`, `DecompressError`: as above. `DecompressOptions` has `max_output_bytes`, `trailing_data`, and `require_eof_marker: bool = false`. The decompressor also has `seek(self, source: *std.Io.File.Reader, offset: VirtualOffset)` and `seekUncompressed(self, source: *std.Io.File.Reader, entries: []const IndexEntry, uoffset: u64)`, and its `framing.blocks` and `framing.eof_marker` tell what was read.
+- `tell(self) error{PositionUnavailable}!VirtualOffset` gives the virtual offset of the next byte a read returns, counted from the input position at `init` or the last seek; between blocks it is the start of the next block with data, as htslib's `bgzf_tell`. Each call costs the same. The decompressor remembers the last 16 decoded blocks with data, so `PositionUnavailable` means one peek held more than 16 such blocks: one peek holds at most 163,840 bytes, so a file whose blocks average more than 10,240 bytes of data never reaches it.
 - `DecompressError` adds to gzip's: `NotBgzf`, `BadBlockSize`, `BlockSizeMismatch`, `BlockTooLarge`, `MissingEofMarker`, `BadVirtualOffset`, `BadIndex`.
 - `Compressor`: `init(self, output, options) std.Io.Writer.Error!void`, `writer`, `err: ?CompressError`, `finish(self) std.Io.Writer.Error!Totals`.
 - `CompressOptions`: `preset: Preset = .even`, `split: Split = .fill`, `index: ?*IndexBuilder = null`. `CompressError`: `error{ WriteFailed, IndexFull }`. `Totals`: `uncompressed: u64`, `compressed: u64`.
 - `Split`: `enum { fill, lines }`. `.lines` gives the block boundaries of `bgzip` 1.24 on text.
 - `VirtualOffset`: `packed struct(u64) { uoffset: u16, coffset: u48 }`.
 - `scan(reader, options: ScanOptions) Scanner`; `Scanner.next() DecompressError!?Block`; `Block`: `coffset: u64`, `size: u32`, `data_size: u32`; `ScanOptions`: `trailing_data`, `require_eof_marker`. The scanner reads block headers and trailers without decoding.
-- `BlockDecoder`: `decodeBlock(self, block: []const u8, out: *[MAX_BLOCK]u8) DecompressError!usize` decodes one whole block and writes `out` only once the block's checks pass.
+- `BlockDecoder`: `decodeBlock(self, block: []const u8, out: *[MAX_BLOCK]u8) DecompressError!usize` decodes one whole block and writes `out` only once the block's checks pass. `decodeBlockInto(self, block, out)` decodes the same block straight into `out`, without the copy, and leaves `out` unspecified after an error.
 - `BlockSplitter`: `init(split)`, `next(self, available: []const u8, at_end: bool) ?usize` returns the length of the next block, never 0; `LOOKAHEAD`.
 - `BlockEncoder`: `compressBlock(self, input: []const u8, out: *[MAX_BLOCK]u8, preset) usize` asserts at most `BLOCK_INPUT` bytes of input.
 - `IndexEntry`: `coffset: u64`, `uoffset: u64`. `IndexBuilder`: `init(entries: []IndexEntry)`, `add(self, coffset, data_size) error{IndexFull}!void`, `slice(self)`. `writeIndex(writer, entries)`. `IndexReader`: `init(reader, file_size) DecompressError!IndexReader`, `next(self) DecompressError!?IndexEntry`.
 - Constants: `MAX_BLOCK = 65536`, `BLOCK_INPUT = 65280`, `EOF_MARKER` (the 28-byte empty block).
+
+## Workspace sizes
+
+Every workspace has a fixed size, checked at compile time, on the supported 64-bit targets. It does not grow with input, output, header fields, or block count. Allocate it once and reuse it.
+
+| Workspace                                      |   Bytes |
+| ---------------------------------------------- | ------: |
+| `gzip.Decompressor`                            | 175,168 |
+| `zlib.Decompressor`                            | 175,160 |
+| `deflate.Decompressor`                         | 175,152 |
+| `bgzf.Decompressor`                            | 175,520 |
+| `zlib.SliceDecoder`, `deflate.SliceDecoder`    |  10,980 |
+| `bgzf.BlockDecoder`                            |  76,516 |
+| `gzip`, `zlib`, and `deflate` `Compressor`     | 428,624 |
+| `bgzf.BlockEncoder`                            | 428,584 |
+| `bgzf.Compressor`                              | 657,544 |
+
+- `SliceDecoder.decode` also uses about 16.3 KiB of stack for outputs under 16 KiB.
+- A release that changes one of these sizes says so in the changelog.
 
 ## tar
 

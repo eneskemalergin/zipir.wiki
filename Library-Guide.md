@@ -7,7 +7,7 @@ zipir's module is named `zipir`. Every decompressor is a `std.Io.Reader` over an
 Fetch the release's source package into your project. It holds only the build files, the source, the tests, and the license:
 
 ```sh
-zig fetch --save=zipir https://github.com/eneskemalergin/zipir/releases/download/v0.2.1/zipir-0.2.1-source.tar.gz
+zig fetch --save=zipir https://github.com/eneskemalergin/zipir/releases/download/v0.3.0/zipir-0.3.0-source.tar.gz
 ```
 
 Zig records the package and its hash in your `build.zig.zon`. Fetch the archive, never a live checkout or `.`: a fetch copies what it is given into Zig's package cache.
@@ -78,7 +78,7 @@ try out.interface.flush();
 
 Every format namespace (`zipir.gzip`, `zipir.zlib`, `zipir.deflate`, `zipir.bgzf`) has the same `Decompressor`, `DecompressOptions`, `DecompressError`, `Compressor`, `CompressOptions`, and `CompressError`, so zlib and raw DEFLATE read and write exactly as above. `zipir.Decompressor(.zlib)` and `zipir.Compressor(.zlib)` name the same types when the format is a comptime value.
 
-For many independent streams already in memory, such as the binary arrays of an mzML file, `SliceDecoder` decodes one complete zlib or raw DEFLATE stream straight into a buffer you own, with a 7.7 KB workspace and up to about 16.3 KiB of stack:
+For many independent streams already in memory, such as the binary arrays of an mzML file, `SliceDecoder` decodes one complete zlib or raw DEFLATE stream straight into a buffer you own, with an 11 KB workspace and up to about 16.3 KiB of stack:
 
 ```zig
 // One whole zlib stream in memory, decoded into a buffer of the size you expect.
@@ -114,7 +114,47 @@ const line = try reader.reader.takeDelimiterExclusive('\n');
 
 The index storage is yours; when it is full, the compressor's writer fails and `writer.err` is `IndexFull`. `.split = .lines` gives exactly the block boundaries of `bgzip` 1.24 on text; `.fill` makes full blocks. `zipir.bgzf.IndexReader` reads a `.gzi` file back and rejects entries that do not increase strictly.
 
+`reader.tell()` gives the virtual offset of the next byte a read returns, the offset a BAM index records for each record: call it before reading a record, and `seek` to it later to come back. Between blocks it names the start of the next block with data, as htslib's `bgzf_tell` does. It answers from the last 16 blocks with data the decompressor decoded, so `PositionUnavailable` means a single peek held more than 16 of them.
+
 For work on single blocks, `zipir.bgzf.scan` walks block headers without decoding, `BlockDecoder` decodes one whole block, and `BlockSplitter` with `BlockEncoder` write blocks one at a time.
+
+### Blocks you compress yourself
+
+`BlockSplitter` decides where blocks end, and each `BlockEncoder.compressBlock` call encodes one block from nothing but its input. Written in order and followed by the EOF marker, the blocks are exactly what `bgzf.Compressor` writes with the same preset and split:
+
+```zig
+var splitter: zipir.bgzf.BlockSplitter = .init(.fill);
+var block: [zipir.bgzf.MAX_BLOCK]u8 = undefined;
+var rest = plain;
+while (splitter.next(rest, true)) |n| {
+    const size = encoder.compressBlock(rest[0..n], &block, .even);
+    try out.writeAll(block[0..size]);
+    rest = rest[n..];
+}
+try out.writeAll(&zipir.bgzf.EOF_MARKER);
+```
+
+`next(available, at_end)` returns `null` until it has `BlockSplitter.LOOKAHEAD` bytes or the input has ended, so a caller that streams keeps that much input ahead. Because blocks are independent, a program that wants several cores can give each thread its own `BlockEncoder`, compress blocks there, and write them in order on one thread; zipir itself starts no threads.
+
+### Many outputs through one encoder
+
+`bgzf.Compressor` holds its own `BlockEncoder` (428,584 bytes). A program writing many BGZF outputs at once, such as one file per group of records, can share one encoder: each output keeps only its pending input and its own `BlockSplitter`, and calls `compressBlock` on the shared encoder whenever a block is ready.
+
+### Copy unchanged blocks
+
+To change the start of a BGZF file, such as a BAM header, without recompressing the rest: `scan` gives each block's offset and size, `BlockDecoder` decodes the block that changes, `BlockEncoder` encodes its new contents (at most `BLOCK_INPUT` bytes), and the remaining blocks are copied byte for byte.
+
+```zig
+var input: std.Io.Reader = .fixed(original);
+var scanner = zipir.bgzf.scan(&input, .{});
+const first = (try scanner.next()).?;
+const n = try block_decoder.decodeBlock(original[@intCast(first.coffset)..][0..first.size], &plain);
+// ... edit plain[0..n] ...
+try out.writeAll(block[0..encoder.compressBlock(plain[0..n], &block, .even)]);
+try out.writeAll(original[first.size..]);
+```
+
+`decodeBlock` writes `plain` only once the block's checks pass. When the caller discards its buffer on any error anyway, as a block cache does, `decodeBlockInto` decodes straight into it and saves the copy of every byte.
 
 ## tar through any format
 
