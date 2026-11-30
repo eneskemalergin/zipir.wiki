@@ -7,7 +7,7 @@ zipir's module is named `zipir`. Every decompressor is a `std.Io.Reader` over an
 Fetch the release's source package into your project. It holds only the build files, the source, the tests, and the license:
 
 ```sh
-zig fetch --save=zipir https://github.com/eneskemalergin/zipir/releases/download/v0.3.2/zipir-0.3.2-source.tar.gz
+zig fetch --save=zipir https://github.com/eneskemalergin/zipir/releases/download/v0.4.0/zipir-0.4.0-source.tar.gz
 ```
 
 Zig records the package and its hash in your `build.zig.zon`. Fetch the archive, never a live checkout or `.`: a fetch copies what it is given into Zig's package cache.
@@ -140,7 +140,7 @@ try out.writeAll(&zipir.bgzf.EOF_MARKER);
 
 ### Many outputs through one encoder
 
-`bgzf.Compressor` holds its own `BlockEncoder` (428,584 bytes). A program writing many BGZF outputs at once, such as one file per group of records, can share one encoder: each output keeps only its pending input and its own `BlockSplitter`, and calls `compressBlock` on the shared encoder whenever a block is ready.
+`bgzf.Compressor` holds its own `BlockEncoder` (428,592 bytes). A program writing many BGZF outputs at once, such as one file per group of records, can share one encoder: each output keeps only its pending input and its own `BlockSplitter`, and calls `compressBlock` on the shared encoder whenever a block is ready.
 
 ### Copy unchanged blocks
 
