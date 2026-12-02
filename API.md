@@ -4,10 +4,10 @@ Everything below is reached through `@import("zipir")`. The [library guide](Libr
 
 ## Package root
 
-- `gzip`, `zlib`, `deflate`, `bgzf`, `tar`: the format namespaces below.
-- `Format`: `enum { gzip, zlib, deflate }`.
+- `gzip`, `zlib`, `deflate`, `zstd`, `bgzf`, `tar`: the format namespaces below.
+- `Format`: `enum { gzip, zlib, deflate, zstd }`.
 - `Decompressor(format)`, `Compressor(format)`: the namespace's `Decompressor` or `Compressor` for a comptime `Format`.
-- `Preset`: `enum { fast = 1, even = 5, dense = 9 }`. The tag values are what the command's `--level 1|5|9` spelling maps onto, not zlib levels: compare presets with another compressor by measured speed and size, not by number.
+- `Preset`: `enum { fast = 1, even = 5, dense = 9 }`. The tag values are the command's `--level 1|5|9` spellings; [Presets](Presets) says what each preset means.
 - `Crc32`, `Adler32`: gzip's CRC-32 and zlib's Adler-32, the same checks the codecs run, with the fastest kernel the CPU has (PCLMUL CRC-32 and AVX2 Adler-32 on x86-64, chosen at run time). `init()`, `update(self, bytes)` any number of times, then `final(self) u32`. `Crc32.init().final()` is `0` and `Adler32.init().final()` is `1`, the values of empty input.
 - `version`: a `std.SemanticVersion`.
 
@@ -39,7 +39,7 @@ Every decoder can fail with `Truncated`, `BadHuffman`, `BadSymbol`, `BadDistance
 ## bgzf
 
 - `Decompressor`, `DecompressOptions`, `DecompressError`: as above. `DecompressOptions` has `max_output_bytes`, `trailing_data`, and `require_eof_marker: bool = false`. The decompressor also has `seek(self, source: *std.Io.File.Reader, offset: VirtualOffset)` and `seekUncompressed(self, source: *std.Io.File.Reader, entries: []const IndexEntry, uoffset: u64)`, and its `framing.blocks` and `framing.eof_marker` tell what was read.
-- `tell(self) error{PositionUnavailable}!VirtualOffset` gives the virtual offset of the next byte a read returns, counted from the input position at `init` or the last seek; between blocks it is the start of the next block with data, as htslib's `bgzf_tell`. Each call costs the same. The decompressor remembers the last 16 decoded blocks with data, so `PositionUnavailable` means one peek held more than 16 such blocks: one peek holds at most 163,840 bytes, so a file whose blocks average more than 10,240 bytes of data never reaches it.
+- `tell(self) error{PositionUnavailable}!VirtualOffset` gives the virtual offset of the next byte a read returns, counted from the input position at `init` or the last seek; between blocks it is the start of the next block with data, and after the last one the start of the block that follows it, such as the EOF marker. htslib's `bgzf_tell` names the next block even when it is empty, so the two differ where an empty block sits between data blocks. A call decodes nothing; it looks up the block in a list of at most 16. The decompressor remembers the last 16 decoded blocks with data, so `PositionUnavailable` means one peek held more than 16 such blocks. One peek holds at most 163,840 bytes, so it takes 17 data blocks in a row with less than that between them, such as a run of tiny blocks.
 - `DecompressError` adds to gzip's: `NotBgzf`, `BadBlockSize`, `BlockSizeMismatch`, `BlockTooLarge`, `MissingEofMarker`, `BadVirtualOffset`, `BadIndex`.
 - `Compressor`: `init(self, output, options) std.Io.Writer.Error!void`, `writer`, `err: ?CompressError`, `finish(self) std.Io.Writer.Error!Totals`.
 - `CompressOptions`: `preset: Preset = .even`, `split: Split = .fill`, `index: ?*IndexBuilder = null`. `CompressError`: `error{ WriteFailed, IndexFull }`. `Totals`: `uncompressed: u64`, `compressed: u64`.
@@ -52,23 +52,46 @@ Every decoder can fail with `Truncated`, `BadHuffman`, `BadSymbol`, `BadDistance
 - `IndexEntry`: `coffset: u64`, `uoffset: u64`. `IndexBuilder`: `init(entries: []IndexEntry)`, `add(self, coffset, data_size) error{IndexFull}!void`, `slice(self)`. `writeIndex(writer, entries)`. `IndexReader`: `init(reader, file_size) DecompressError!IndexReader`, `next(self) DecompressError!?IndexEntry`.
 - Constants: `MAX_BLOCK = 65536`, `BLOCK_INPUT = 65280`, `EOF_MARKER` (the 28-byte empty block).
 
+## zstd
+
+`zipir.zstd` has the shared shape above, `Decompressor`, `DecompressOptions`, `DecompressError`, `Compressor`, `CompressOptions`, `CompressError`, and a `SliceDecoder`:
+
+- `Decompressor` reads every frame of the input in turn and skips skippable frames. Its window cap is 8 MiB: a frame that declares a larger window is `WindowTooLarge`. The workspace holds the cap plus three blocks, and a frame touches only its own window plus at most two blocks of it, so the cap costs address space, not memory, until a frame needs it. `SliceDecoder` takes any window.
+- `DecompressError` adds `InputBufferTooSmall` (`trailing_data = .leave` with an input reader whose buffer is under 4 bytes) and `PeekTooLarge` (a peek over 128 KiB).
+- `SliceDecoder.decode(self, input, output) SliceError!usize` decodes every frame in `input` into `output`, which is also the history, so it takes frames of any window. Its workspace is tables only (26,624 bytes) and may be reused after any result; `SliceError` is `DecompressError` without `ReadFailed`, `InputBufferTooSmall`, and `PeekTooLarge`.
+- `Compressor` writes one frame. `writer.flush()` ends the current block and flushes the output; `finish` writes the last block and the content checksum. Apart from where `flush` falls, the frame depends only on the bytes and the preset, not on the write sizes, and a contiguous request of up to 32 KiB (`writableSlice`, `writeInt`, `print`) always fits. A larger one fits only while the current block still has that much room; otherwise it is `WriteFailed` and the compressor is closed, because ending the block early would make the frame depend on the write sizes. `writeAll` takes any length. Input shorter than one block (128 KiB) is written as a single-segment frame with its content size. For longer input, call `pledge(size)` after `init` and before writing: the frame header then records `size`, as a single segment when it fits the preset's window and beside the window otherwise, so a reader such as `SliceDecoder` can size its output from the header. Writing more than `size` or finishing with less is `WriteFailed`, and the compressor is closed. The presets use windows of 512 KiB (`fast`) and 2 MiB (`even` and `dense`). `even` and `dense` write a block as several where its content changes, so a frame can hold more blocks than its size divided by 128 KiB. Each open compressor holds its own workspace of 5,013,952 bytes, so a program that writes many small arrays should finish one and call `init` again for the next rather than keep one compressor per array: a reused compressor writes the same frame as a fresh one.
+- Errors: `Truncated`, `BadHeader`, `WindowTooLarge`, `DictionaryUnsupported` (a nonzero dictionary ID), `BadBlock`, `BadLiterals`, `BadHuffman`, `BadSequences`, `BadOffset`, `ContentSizeMismatch`, `ChecksumMismatch`, `TrailingData`, `OutputLimitExceeded`. A block's damage is reported before an output limit it also passes.
+
 ## Workspace sizes
 
 Every workspace has a fixed size, checked at compile time, on the supported 64-bit targets. It does not grow with input, output, header fields, or block count. Allocate it once and reuse it.
 
-| Workspace                                      |   Bytes |
-| ---------------------------------------------- | ------: |
-| `gzip.Decompressor`                            | 175,296 |
-| `zlib.Decompressor`                            | 175,160 |
-| `deflate.Decompressor`                         | 175,152 |
-| `bgzf.Decompressor`                            | 175,520 |
-| `zlib.SliceDecoder`, `deflate.SliceDecoder`    |  10,980 |
-| `bgzf.BlockDecoder`                            |  76,516 |
-| `gzip`, `zlib`, and `deflate` `Compressor`     | 428,632 |
-| `bgzf.BlockEncoder`                            | 428,592 |
-| `bgzf.Compressor`                              | 657,552 |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/workspaces-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/workspaces-light.png">
+    <img alt="Bar chart of every zipir workspace size on a log scale, from 10,980 bytes for the zlib and deflate SliceDecoder to 8,808,832 bytes for zstd.Decompressor." src="assets/workspaces-light.png">
+  </picture>
+</p>
+<p align="center"><sub><b>Figure 1.</b> Each bar is one workspace's fixed size, on a log scale. The zstd reader and writer hold a window of megabytes, the DEFLATE family a 32 KiB window, its tables and a buffer of decoded bytes, and the slice decoders tables only.</sub></p>
 
-- `SliceDecoder.decode` also uses about 16.3 KiB of stack for outputs under 16 KiB.
+| Workspace                                   |      Bytes |
+| ------------------------------------------- | ---------: |
+| `gzip.Decompressor`                         |    175,296 |
+| `zlib.Decompressor`                         |    175,160 |
+| `deflate.Decompressor`                      |    175,152 |
+| `bgzf.Decompressor`                         |    175,520 |
+| `zlib.SliceDecoder`, `deflate.SliceDecoder` |     10,980 |
+| `bgzf.BlockDecoder`                         |     76,516 |
+| `gzip`, `zlib`, and `deflate` `Compressor`  |    428,632 |
+| `bgzf.BlockEncoder`                         |    428,592 |
+| `bgzf.Compressor`                           |    657,552 |
+| `zstd.Decompressor`                         |  8,808,832 |
+| `zstd.SliceDecoder`                         |     26,624 |
+| `zstd.Compressor`                           |  5,013,952 |
+
+- The zlib and deflate `SliceDecoder.decode` also use about 16.3 KiB of stack for outputs under 16 KiB.
+- A zstd workspace is touched only as far as a frame or preset needs: a frame's window plus at most two blocks for `zstd.Decompressor`, and one preset's window, block, and tables for `zstd.Compressor`.
 - A release that changes one of these sizes says so in the changelog.
 
 ## tar

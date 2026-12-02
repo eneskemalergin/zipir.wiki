@@ -1,12 +1,14 @@
 # Development
 
+This page maps the code, the tests and the wiki onto each other, so a change to one can find the others.
+
 ## Layout
 
-- `src/engine/`: the DEFLATE decoder and encoder shared by every format.
-- `src/stream/`: the `std.Io.Reader` and `std.Io.Writer` every decompressor and compressor is.
-- `src/format/`: gzip, zlib, raw DEFLATE, and BGZF.
+- `src/engine/`: the DEFLATE decoder and encoder shared by gzip, zlib, raw DEFLATE, and BGZF; `src/engine/zstd/` holds the zstd decoder and encoder.
+- `src/stream/`: the `std.Io.Reader` and `std.Io.Writer` the gzip, zlib, raw DEFLATE, and BGZF decompressors and compressors are; zstd's are in `src/format/zstd.zig`.
+- `src/format/`: gzip, zlib, raw DEFLATE, BGZF, and zstd.
 - `src/archive/`: tar.
-- `src/kernel/`: CRC-32, Adler-32, and match copies, with their CPU-specific paths.
+- `src/kernel/`: CRC-32, Adler-32 and the DEFLATE decode loop with their CPU-specific paths, and the match copies.
 - `src/cli/`: the `zipir` command.
 - `tests/`: the public contract tests and their fixtures, kept quick: under 250 ms a test and 3 s a test binary in Debug.
 - `validation/`: the long and heavy checks, as their own package; not part of the source package (its `README.md`).
@@ -15,18 +17,24 @@
 
 ## Tests
 
-```sh
-zig fmt --check src tests build.zig tools/build.zig tools/zig integration validation
-zig build test --summary all
-zig build test -Doptimize=ReleaseFast --summary all
-zig build test -Dkernel-backend=portable --summary all
-zig build test -Dcpu=baseline --summary all
-cd integration/package-consumer && zig build test --summary all
+<!-- run: skip runs the repository's own builds and tests -->
+```console
+$ zig fmt --check src tests build.zig tools/build.zig tools/zig integration validation
+$ zig build test --summary all
+$ zig build test -Doptimize=ReleaseFast --summary all
+$ zig build test -Dkernel-backend=portable --summary all
+$ zig build test -Dcpu=baseline --summary all
+$ zig build test -Dcpu=x86_64_v3 --summary all
+$ cd integration/package-consumer && zig build test --summary all
 ```
 
 The long checks run from `validation/`: `zig build check` builds them and runs their seeds in seconds, and `-Dbudget=full` runs the contract suites with every long property at the size it was written for, which `tests/` bounds to stay quick.
 
 Every test is named `[type] - [target]: behavior`, for example `[failure] - [gzip decompressor]: ...`, with the type one of `unit`, `edge`, `failure`, `property`, `fuzz`, `regression`, `integration`, or `cli`.
+
+## The wiki
+
+`wiki/` holds these pages and, in `wiki/assets/`, each figure as a light and a dark PNG. `.github/scripts/wiki_figures.py` draws the figures from the values the pages show, on GitHub's page colours with every mark coloured from the project palette (`assets/palette.json`), and `.github/scripts/wiki_check.sh` (run by CI before the wiki is published) checks that every page link and every image resolves. Each `console` block is a real run of the command against the files its page writes; a block that cannot run in a scratch folder (a build, a network fetch) says why above it.
 
 ## CI
 
@@ -41,5 +49,5 @@ A release is a tag `vX.Y.Z` on `main`'s head; nothing else starts one. The tag m
 ## Conventions
 
 - Zig source carries one comment: the `//!` module statement at the top of each file, which holds every contract the code cannot show. There are no `//` or `///` comments.
-- Commit messages are one line, `type: subject`, 72 characters or less: `feat`, `fix`, `perf`, `refactor`, `build`, `test`, `docs`, `chore`, `ci`, or `revert`.
+- Commit messages are one line, `type: subject`, 60 characters or less: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `style`, `chore`, `bench`, `build`, or `ci`.
 - Windows is not a supported platform; please do not send changes for it.

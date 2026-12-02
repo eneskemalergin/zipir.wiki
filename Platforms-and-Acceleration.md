@@ -4,29 +4,48 @@
 
 zipir supports Linux and macOS on x86-64 and ARM64. CI builds and tests all four on their own runners, and the release publishes a command binary for each.
 
+The x86-64 command binaries of a release are built for the x86-64-v3 instruction set (AVX2, BMI2, FMA): Intel Core processors since Haswell (2013) and AMD processors since Excavator (2015). Older CPUs lack it, and so do some Intel Pentium, Celeron, and Atom models sold later. On a CPU without it the Linux binary prints one line and exits with status 2; the macOS binary has no such check. Build zipir from source there: a source build targets the CPU you build on, and the library has no minimum beyond x86-64.
+
 Windows is not supported. I would like to support it properly, but keeping native Windows builds reliable takes more time than I can justify, and I would rather say so than publish something I cannot support well. WSL with the Linux build may work; I have not tested it.
 
 ## CPU kernels
 
-The DEFLATE engine is portable Zig on every system. Two checksum kernels and the decode loop have faster paths:
+The DEFLATE and zstd engines are portable Zig on every system. Two checksum kernels and the decode loop have faster paths:
 
-| Kernel              | x86-64                          | ARM64                                              |
-| ------------------- | ------------------------------- | -------------------------------------------------- |
-| CRC-32 (gzip, BGZF) | PCLMUL fold, chosen at run time | ARMv8 CRC instruction when the build target has it |
-| Adler-32 (zlib)     | AVX2, chosen at run time        | portable                                           |
-| DEFLATE decode loop | BMI2 copy, chosen at run time   | built for the target                               |
+| Kernel              | x86-64            | ARM64                       |
+| ------------------- | ----------------- | --------------------------- |
+| CRC-32 (gzip, BGZF) | PCLMUL fold       | ARMv8 CRC, when the target has it |
+| Adler-32 (zlib)     | AVX2              | portable                    |
+| DEFLATE decode loop | BMI2 build        | portable                    |
 
-On x86-64, zipir asks the CPU once which features it has and picks each kernel from the answer, so one binary is fast on a new CPU and still correct on an old one. On ARM64 the choice is made when the program is built: a build for a CPU with the CRC extension, such as any Apple silicon Mac, uses the instruction; a build for the generic ARM64 baseline uses the portable path. Every accelerated kernel keeps a portable twin, and tests check each against an independent reference.
+```mermaid
+flowchart LR
+    k[a kernel<br/>is called] -- "-Dkernel-backend=portable" --> port([portable twin])
+    k -- "x86-64, the build target<br/>has the feature" --> built([fast kernel,<br/>compiled in])
+    k -- "x86-64, the build target<br/>lacks the feature" --> cpu[CPUID, asked once<br/>per process]
+    cpu -- "the CPU has it" --> run([fast kernel,<br/>chosen at run time])
+    cpu -- "the CPU lacks it" --> port
+    k -- "ARM64 CRC-32, the build<br/>target has CRC" --> built
+    k -- "ARM64, anything else" --> port
+    classDef ok fill:#116329,stroke:#4ac26b,color:#ffffff
+    class port,built,run ok
+    linkStyle default stroke:#8b949e
+```
+
+<p align="center"><sub><b>Figure 1.</b> How each kernel is chosen. On x86-64 a build for the oldest CPU still reaches the fast kernels, through one CPU check per process; on ARM64 only the build target decides, and only CRC-32 has a fast kernel there.</sub></p>
+
+On x86-64, a kernel whose feature the build target already has is compiled in; otherwise zipir asks the CPU once which features it has and picks each kernel from the answer, so one binary is fast on a new CPU and still correct on an old one. On ARM64 the choice is made when the program is built: a build for a CPU with the CRC extension, such as any Apple silicon Mac, uses the instruction; a build for the generic ARM64 baseline uses the portable path. Every accelerated kernel keeps a portable twin, and tests check each against an independent reference.
 
 Acceleration is x86-64 first: every speed number I publish is from Linux x86-64 with AVX2.
 
 ## Build options
 
 - The default build targets the CPU you build on.
-- `-Dcpu=baseline` targets the oldest CPU of the architecture. On x86-64 the binary still picks PCLMUL, AVX2, and the BMI2 decode loop at run time; the release binaries are built this way.
+- `-Dcpu=baseline` targets the oldest CPU of the architecture. On x86-64 the binary still picks PCLMUL, AVX2, and the BMI2 decode loop at run time; the ARM64 release binaries are built this way.
+- `-Dcpu=x86_64_v3` is what the x86-64 release binaries use. The kernels are compiled in, zstd and the encoders use the newer instructions throughout, and on Linux the command checks the CPU when it starts.
 - `-Dkernel-backend=portable` forces every kernel onto its portable path, for testing or for comparing speed. A dependent passes it as `.@"kernel-backend" = .portable`.
 - `-Doptimize=ReleaseFast` is the release mode; it also strips the command.
 
 ## Threads and memory
 
-zipir starts no threads and allocates nothing while it compresses or decompresses. Each stream lives in one fixed workspace, so a program can run as many streams in parallel as it has cores, each on its own workspace.
+The library starts no threads and allocates nothing while it compresses or decompresses; the command allocates the workspaces its job needs before it starts. Each stream lives in one fixed workspace, so a program can run as many streams in parallel as it has cores and memory for, each on its own workspace.
